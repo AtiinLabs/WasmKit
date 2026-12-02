@@ -50,7 +50,20 @@ extension Execution {
 
             let value = sp[immediate.delta]
             let pageCount: UInt64 = isMemory64 ? value.i64 : UInt64(value.i32)
-            let oldPageCount = try memory.grow(by: Int(pageCount), resourceLimiter: store.value.resourceLimiter)
+            let (bytes, overflow) = pageCount.multipliedReportingOverflow(by: UInt64(MemoryEntity.pageSize))
+            let cost = overflow ? UInt64.max : bytes
+            // The budget is consulted once the growth is known to be permitted and before any page
+            // is allocated, so an unaffordable growth leaves the memory as it was.
+            let oldPageCount = try memory.grow(
+                by: Int(pageCount), resourceLimiter: store.value.resourceLimiter,
+                beforeMutation: { try requireBytesCopied(cost) })
+            // Charge only for a growth that happened: a refused one did no work. `grow` reports
+            // refusal as -1 rather than throwing, hence the check against the old page count.
+            let oldPageCountValue = UntypedValue(oldPageCount)
+            let grew = isMemory64 ? oldPageCountValue.i64 != (-1 as Int64).unsigned : oldPageCountValue.i32 != (-1 as Int32).unsigned
+            if grew {
+                chargeBytesCopied(cost)
+            }
             CurrentMemory.assign(md: &md, ms: &ms, memory: &memory)
             sp[immediate.result] = UntypedValue(oldPageCount)
         }
@@ -64,7 +77,10 @@ extension Execution {
             let size = sp[immediate.size].i32
             let source = sp[immediate.sourceOffset].i32
             let destination = sp[immediate.destOffset].asAddressOffset(memory.limit.isMemory64)
-            try memory.initialize(segment, from: source, to: destination, count: size)
+            try memory.initialize(
+                segment, from: source, to: destination, count: size,
+                beforeMutation: { try requireBytesCopied(UInt64(size)) })
+            chargeBytesCopied(UInt64(size))
         }
     }
     mutating func memoryDataDrop(sp: Sp, immediate: Instruction.MemoryDataDropOperand) {
@@ -78,7 +94,10 @@ extension Execution {
             let size = sp[immediate.size].asAddressOffset(isMemory64)
             let source = sp[immediate.sourceOffset].asAddressOffset(isMemory64)
             let destination = sp[immediate.destOffset].asAddressOffset(isMemory64)
-            try memory.copy(from: source, to: destination, count: size)
+            try memory.copy(
+                from: source, to: destination, count: size,
+                beforeMutation: { try requireBytesCopied(size) })
+            chargeBytesCopied(size)
         }
     }
     mutating func memoryFill(sp: Sp, immediate: Instruction.MemoryFillOperand) throws {
@@ -95,6 +114,11 @@ extension Execution {
             else {
                 throw Trap(.memoryOutOfBounds)
             }
+
+            // Past the bounds check and ahead of the work, so a fill the budget cannot cover is
+            // refused before it touches memory.
+            try requireBytesCopied(UInt64(copyCounter))
+            chargeBytesCopied(UInt64(copyCounter))
 
             memoryInstance.data.replaceSubrange(
                 destinationIndex..<destinationIndex + copyCounter,

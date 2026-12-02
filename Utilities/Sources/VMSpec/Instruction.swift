@@ -624,6 +624,32 @@ extension VMGen {
         instructions += floatUnaryOps.map(\.instruction)
         instructions += miscInsts
         instructions += memoryAtomicInsts
+        instructions += [
+            Instruction(
+                name: "consumeFuel",
+                documentation: """
+                    Charge the fuel cost of the region that begins here
+
+                    Emitted at function entry, at loop headers and at the arms of an `if`, and only
+                    when the engine is configured with fuel metering. The immediate is the summed
+                    cost of the Wasm operators in the region, so a region is charged once, before it
+                    runs. Raises `Trap(.outOfFuel)` when the budget cannot cover the charge.
+                    """,
+                mayThrow: true,
+                immediateLayout: .consumeFuel
+            ),
+            Instruction(
+                name: "checkEpoch",
+                documentation: """
+                    Check the engine's epoch against the store's deadline
+
+                    Emitted at function entry and at loop headers, and only when the engine is
+                    configured with epoch interruption. Raises `Trap(.epochDeadlineReached)` once
+                    the epoch has reached the deadline.
+                    """,
+                mayThrow: true
+            ),
+        ]
         return instructions
     }
 

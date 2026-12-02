@@ -299,6 +299,20 @@ struct InstructionTranslator: InstructionVisitor {
     typealias LabelRef = Int
     typealias ValueType = WasmTypes.ValueType
 
+    /// The fuel meter of a region being translated, when the engine meters fuel.
+    ///
+    /// A "region" is a stretch of code that always runs from its head: a function body, a loop
+    /// body, or one arm of an `if`. Each one is charged once, up front, by a `consumeFuel`
+    /// instruction at its head whose immediate is the summed cost of the operators inside it.
+    /// The cost is only known once the region has been translated, so the instruction is emitted
+    /// with a zero immediate and patched at `meter` when the region closes.
+    fileprivate struct FuelRegion {
+        /// Position of the region's `consumeFuel` instruction.
+        let meter: MetaProgramCounter
+        /// Summed cost of the operators translated into this region so far.
+        var cost: UInt64
+    }
+
     struct ControlStack {
         typealias BlockType = FunctionType
 
@@ -317,6 +331,13 @@ struct InstructionTranslator: InstructionVisitor {
             let continuation: LabelRef
             var kind: Kind
             var reachable: Bool = true
+            /// Set when this frame opened a fuel region: the state to restore when it closes.
+            ///
+            /// `nil` for frames that share their parent's meter (`block`) and for every frame
+            /// when the engine does not meter fuel.
+            fileprivate var fuelRegion: FuelRegion? = nil
+            /// The enclosing region, saved while this frame's region is the current one.
+            fileprivate var enclosingFuelRegion: FuelRegion? = nil
 
             var copyTypes: [ValueType] {
                 switch self.kind {
@@ -341,6 +362,21 @@ struct InstructionTranslator: InstructionVisitor {
 
         mutating func popFrame() -> ControlFrame? {
             self.frames.popLast()
+        }
+
+        /// Whether the operators being translated right now will ever run.
+        ///
+        /// Reads the flag in place rather than copying the frame, because fuel metering consults
+        /// it once per operator.
+        var isCurrentFrameReachable: Bool {
+            self.frames.last?.reachable ?? false
+        }
+
+        /// Records the fuel region opened by the frame on top of the stack.
+        fileprivate mutating func setCurrentFuelRegion(_ region: FuelRegion, enclosing: FuelRegion?) {
+            guard !self.frames.isEmpty else { return }
+            self.frames[self.frames.count - 1].fuelRegion = region
+            self.frames[self.frames.count - 1].enclosingFuelRegion = enclosing
         }
 
         mutating func markUnreachable() throws {
@@ -598,6 +634,15 @@ struct InstructionTranslator: InstructionVisitor {
             #endif
         }
 
+        /// Overwrites the instruction previously emitted at `position`.
+        ///
+        /// The replacement must occupy the same number of code slots as the instruction it
+        /// replaces, which holds for a fuel meter: it is always a `consumeFuel` with a
+        /// fixed-width immediate, emitted with a zero cost and patched with the real one.
+        mutating func patch(at position: MetaProgramCounter, _ instruction: Instruction) {
+            assign(at: position.offsetFromHead, instruction)
+        }
+
         private mutating func assign(at index: Int, _ instruction: Instruction) {
             trace("assign: \(instruction)")
             let headSlot = instruction.headSlot(threadingModel: engineConfiguration.threadingModel)
@@ -813,6 +858,9 @@ struct InstructionTranslator: InstructionVisitor {
     let funcTypeInterner: Interner<FunctionType>
     var module: InternalInstance
     private var iseqBuilder: ISeqBuilder
+    let engineConfiguration: EngineConfiguration
+    /// The fuel region being translated, when the engine meters fuel; `nil` otherwise.
+    private var fuelRegion: FuelRegion?
     var controlStack: ControlStack
     var valueStack: ValueStack
     var locals: Locals
@@ -850,6 +898,7 @@ struct InstructionTranslator: InstructionVisitor {
         self.funcTypeInterner = funcTypeInterner
         self.type = type
         self.module = module
+        self.engineConfiguration = engineConfiguration
         self.iseqBuilder = ISeqBuilder(engineConfiguration: engineConfiguration)
         self.controlStack = ControlStack()
         self.stackLayout = try StackLayout(
@@ -886,6 +935,70 @@ struct InstructionTranslator: InstructionVisitor {
     private mutating func emit(_ instruction: Instruction, resultRelink: ISeqBuilder.ResultRelink? = nil) {
         self.updateInstructionMapping()
         iseqBuilder.emit(instruction, resultRelink: resultRelink)
+    }
+
+    // MARK: - Epoch interruption
+
+    /// Emits an epoch check, when the engine asks for epoch interruption.
+    ///
+    /// Emitted at function entry and at loop headers, so that every path that can run unboundedly
+    /// passes one.
+    private mutating func emitEpochCheck() {
+        guard engineConfiguration.epochInterruption else { return }
+        emit(.checkEpoch)
+        iseqBuilder.resetLastEmission()
+    }
+
+    // MARK: - Fuel metering
+
+    /// Emits the meter for a region starting here and makes it the region being charged.
+    ///
+    /// Does nothing when the engine does not meter fuel. The meter is attached to the control
+    /// frame on top of the stack, which must be the frame that owns the region, so that
+    /// ``closeFuelRegion(of:)`` can give it its final cost when that frame ends.
+    private mutating func openFuelRegion() {
+        guard engineConfiguration.fuelMetering else { return }
+        let meter = iseqBuilder.insertingPC
+        emit(.consumeFuel(Instruction.ConsumeFuelOperand(raw: 0)))
+        // A result relink that reached back past the meter would patch the wrong instruction, so
+        // put the meter out of its reach.
+        iseqBuilder.resetLastEmission()
+        let enclosing = fuelRegion
+        let region = FuelRegion(meter: meter, cost: 0)
+        fuelRegion = region
+        controlStack.setCurrentFuelRegion(region, enclosing: enclosing)
+    }
+
+    /// Writes the accumulated cost into the meter `frame` opened, and makes the enclosing region
+    /// current again. Does nothing for a frame that shares its parent's meter.
+    private mutating func closeFuelRegion(of frame: ControlStack.ControlFrame) {
+        guard frame.fuelRegion != nil, let region = fuelRegion else { return }
+        iseqBuilder.patch(at: region.meter, .consumeFuel(Instruction.ConsumeFuelOperand(raw: region.cost)))
+        fuelRegion = frame.enclosingFuelRegion
+    }
+
+    /// Prices the operator about to be translated at one unit, in the region being translated.
+    ///
+    /// Charged before the operator is visited, so that it lands in the region that is current at
+    /// that moment rather than in one the operator itself opens: an `if` belongs to the region
+    /// that evaluates its condition, not to the arm it guards.
+    ///
+    /// The operators that generate no code give the unit back in ``refundFuelForFreeOperator()``.
+    ///
+    /// Operators in unreachable code are not charged: they can never run.
+    private mutating func chargeFuelForOperator() {
+        guard fuelRegion != nil, controlStack.isCurrentFrameReachable else { return }
+        fuelRegion?.cost += 1
+    }
+
+    /// Gives back the unit charged by ``chargeFuelForOperator()`` for an operator that generates
+    /// no code: `nop`, `drop`, `block`, `loop`, `unreachable`, `return`, `else` and `end`.
+    ///
+    /// Call it as the first act of the visit method, before anything that opens or closes a region
+    /// or changes reachability, so that the refund lands where the charge did.
+    private mutating func refundFuelForFreeOperator() {
+        guard fuelRegion != nil, controlStack.isCurrentFrameReachable else { return }
+        fuelRegion?.cost -= 1
     }
 
     @discardableResult
@@ -1094,6 +1207,12 @@ struct InstructionTranslator: InstructionVisitor {
         try iseqBuilder.assertDanglingLabels()
 
         iseqBuilder.emit(._return)
+        // The function body's region closes here rather than in `visitEnd`, which returns for the
+        // root frame without popping it.
+        if let region = fuelRegion {
+            iseqBuilder.patch(at: region.meter, .consumeFuel(Instruction.ConsumeFuelOperand(raw: region.cost)))
+            fuelRegion = nil
+        }
         let instructions = iseqBuilder.finalize()
         // TODO: Figure out a way to avoid the copy here while keeping the execution performance.
         let buffer = allocator.allocateInstructions(capacity: instructions.count)
@@ -1134,10 +1253,16 @@ struct InstructionTranslator: InstructionVisitor {
             // Emit `onEnter` instruction at the beginning of the function
             emit(.onEnter(functionIndex))
         }
+        // The function body is a region: everything reachable without taking a back-edge or
+        // entering an `if` arm is charged once, here, before any of it runs.
+        emitEpochCheck()
+        openFuelRegion()
         var parser = ExpressionParser(code: code)
         var offset = parser.offset
         do {
-            while try parser.visit(visitor: &self) {
+            while true {
+                chargeFuelForOperator()
+                guard try parser.visit(visitor: &self) else { break }
                 offset = parser.offset
             }
         } catch var error as ValidationError {
@@ -1150,14 +1275,17 @@ struct InstructionTranslator: InstructionVisitor {
     // MARK: - Visitor
 
     mutating func visitUnreachable() throws -> Output {
+        refundFuelForFreeOperator()
         emit(.unreachable)
         try markUnreachable()
     }
     mutating func visitNop() -> Output {
+        refundFuelForFreeOperator()
         emit(.nop)
     }
 
     mutating func visitBlock(blockType: WasmParser.BlockType) throws -> Output {
+        refundFuelForFreeOperator()
         let blockType = try module.resolveBlockType(blockType)
         let endLabel = iseqBuilder.allocLabel()
         self.preserveLocalsOnStack(depth: self.valueStack.height)
@@ -1166,6 +1294,7 @@ struct InstructionTranslator: InstructionVisitor {
     }
 
     mutating func visitLoop(blockType: WasmParser.BlockType) throws -> Output {
+        refundFuelForFreeOperator()
         let blockType = try module.resolveBlockType(blockType)
         preserveOnStack(depth: blockType.parameters.count)
         iseqBuilder.resetLastEmission()
@@ -1178,6 +1307,10 @@ struct InstructionTranslator: InstructionVisitor {
             _ = valueStack.push(param)
         }
         controlStack.pushFrame(ControlStack.ControlFrame(blockType: blockType, stackHeight: stackHeight, continuation: headLabel, kind: .loop))
+        // After the label, so that the back-edge lands on the check and the meter, and every
+        // iteration passes both. This is what bounds a guest that loops without ever calling out.
+        emitEpochCheck()
+        openFuelRegion()
     }
 
     mutating func visitIf(blockType: WasmParser.BlockType) throws -> Output {
@@ -1201,6 +1334,9 @@ struct InstructionTranslator: InstructionVisitor {
                 kind: .if(elseLabel: elseLabel, endLabel: endLabel, isElse: false)
             )
         )
+        // The `then` arm is its own region, and it must be metered after the conditional branch
+        // that guards it.
+        defer { openFuelRegion() }
         guard let condition = condition else { return }
         self.updateInstructionMapping()
         iseqBuilder.emitWithLabel(Instruction.brIfNot, endLabel) { iseqBuilder, selfPC, endPC in
@@ -1216,6 +1352,7 @@ struct InstructionTranslator: InstructionVisitor {
     }
 
     mutating func visitElse() throws -> Output {
+        refundFuelForFreeOperator()
         var frame = try controlStack.currentFrame()
         guard case .if(let elseLabel, let endLabel, _) = frame.kind else {
             throw ValidationError(.expectedIfControlFrame)
@@ -1237,8 +1374,12 @@ struct InstructionTranslator: InstructionVisitor {
             throw ValidationError(.valuesRemainingAtEndOfBlock)
         }
         _ = controlStack.popFrame()
+        // The `then` arm ends here, so its meter can be given its final cost.
+        closeFuelRegion(of: frame)
         frame.kind = .if(elseLabel: elseLabel, endLabel: endLabel, isElse: true)
         frame.reachable = true
+        frame.fuelRegion = nil
+        frame.enclosingFuelRegion = nil
         controlStack.pushFrame(frame)
 
         // Re-push parameters
@@ -1246,9 +1387,12 @@ struct InstructionTranslator: InstructionVisitor {
             _ = valueStack.push(parameter)
         }
         try iseqBuilder.pinLabelHere(elseLabel)
+        // The `else` arm is a region of its own, entered only when the condition was false.
+        openFuelRegion()
     }
 
     mutating func visitEnd() throws -> Output {
+        refundFuelForFreeOperator()
         let toBePopped = try controlStack.currentFrame()
         iseqBuilder.resetLastEmission()
         if case .block(root: true) = toBePopped.kind {
@@ -1286,6 +1430,9 @@ struct InstructionTranslator: InstructionVisitor {
             _ = valueStack.push(result)
         }
         _ = controlStack.popFrame()
+        // A loop body, a `then` without an `else`, or an `else`: whichever region this frame
+        // opened is complete, so its meter gets the cost accumulated for it.
+        closeFuelRegion(of: toBePopped)
     }
 
     private static func computePopCount(
@@ -1491,6 +1638,7 @@ struct InstructionTranslator: InstructionVisitor {
     }
 
     mutating func visitReturn() throws -> Output {
+        refundFuelForFreeOperator()
         try translateReturn()
         try markUnreachable()
     }
@@ -1609,6 +1757,7 @@ struct InstructionTranslator: InstructionVisitor {
     }
 
     mutating func visitDrop() throws -> Output {
+        refundFuelForFreeOperator()
         _ = try popAnyOperand()
         iseqBuilder.resetLastEmission()
     }

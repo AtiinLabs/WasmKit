@@ -31,10 +31,18 @@ extension Execution {
         let growthValue = sp.getReference(VReg(immediate.value), type: table.tableType)
 
         let oldSize = table.elements.count
-        guard try table.withValue({ try $0.grow(by: growthSize, value: growthValue, resourceLimiter: store.value.resourceLimiter) }) else {
+        let cost = bytesOfElements(growthSize)
+        guard
+            try table.withValue({
+                try $0.grow(
+                    by: growthSize, value: growthValue, resourceLimiter: store.value.resourceLimiter,
+                    beforeMutation: { try requireBytesCopied(cost) })
+            })
+        else {
             sp[immediate.result] = UntypedValue(.i32(Int32(-1).unsigned))
             return
         }
+        chargeBytesCopied(cost)
         sp[immediate.result] = UntypedValue(table.limits.isMemory64 ? .i64(UInt64(oldSize)) : .i32(UInt32(oldSize)))
     }
     mutating func tableFill(sp: Sp, immediate: Instruction.TableFillOperand) throws {
@@ -43,7 +51,13 @@ extension Execution {
         let fillValue = sp.getReference(immediate.value, type: table.tableType)
         let startIndex = sp[immediate.destOffset].asAddressOffset(table.limits.isMemory64)
 
-        try table.withValue { try $0.fill(repeating: fillValue, from: Int(startIndex), count: Int(fillCounter)) }
+        let cost = bytesOfElements(fillCounter)
+        try table.withValue {
+            try $0.fill(
+                repeating: fillValue, from: Int(startIndex), count: Int(fillCounter),
+                beforeMutation: { try requireBytesCopied(cost) })
+        }
+        chargeBytesCopied(cost)
     }
     mutating func tableCopy(sp: Sp, immediate: Instruction.TableCopyOperand) throws {
         let sourceTableIndex = immediate.sourceIndex
@@ -58,7 +72,11 @@ extension Execution {
         let sourceIndex = sp[immediate.sourceOffset].asAddressOffset(sourceTable.limits.isMemory64)
         let destinationIndex = sp[immediate.destOffset].asAddressOffset(destinationTable.limits.isMemory64)
 
-        try destinationTable.copy(sourceTable, from: Int(sourceIndex), to: Int(destinationIndex), count: Int(size))
+        let cost = bytesOfElements(size)
+        try destinationTable.copy(
+            sourceTable, from: Int(sourceIndex), to: Int(destinationIndex), count: Int(size),
+            beforeMutation: { try requireBytesCopied(cost) })
+        chargeBytesCopied(cost)
     }
     mutating func tableInit(sp: Sp, immediate: Instruction.TableInitOperand) throws {
         let tableIndex = immediate.tableIndex
@@ -70,13 +88,16 @@ extension Execution {
         let sourceIndex = UInt64(sp[immediate.sourceOffset].i32)
         let destinationIndex = sp[immediate.destOffset].asAddressOffset(destinationTable.limits.isMemory64)
 
+        let cost = bytesOfElements(copyCounter)
         try destinationTable.withValue {
             try $0.initialize(
                 sourceElement,
                 from: Int(sourceIndex), to: Int(destinationIndex),
-                count: Int(copyCounter)
+                count: Int(copyCounter),
+                beforeMutation: { try requireBytesCopied(cost) }
             )
         }
+        chargeBytesCopied(cost)
     }
     mutating func tableElementDrop(sp: Sp, immediate: Instruction.TableElementDropOperand) {
         let segment = currentInstance(sp: sp).elementSegments[Int(immediate.index)]

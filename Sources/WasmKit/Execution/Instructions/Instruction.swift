@@ -445,6 +445,19 @@ enum Instruction: Equatable {
     case i64AtomicStore16(Instruction.StoreOperand)
     /// WebAssembly Core Instruction `i64.atomic.store32`
     case i64AtomicStore32(Instruction.StoreOperand)
+    /// Charge the fuel cost of the region that begins here
+    /// 
+    /// Emitted at function entry, at loop headers and at the arms of an `if`, and only
+    /// when the engine is configured with fuel metering. The immediate is the summed
+    /// cost of the Wasm operators in the region, so a region is charged once, before it
+    /// runs. Raises `Trap(.outOfFuel)` when the budget cannot cover the charge.
+    case consumeFuel(Instruction.ConsumeFuelOperand)
+    /// Check the engine's epoch against the store's deadline
+    /// 
+    /// Emitted at function entry and at loop headers, and only when the engine is
+    /// configured with epoch interruption. Raises `Trap(.epochDeadlineReached)` once
+    /// the epoch has reached the deadline.
+    case checkEpoch
 }
 
 extension Instruction {
@@ -894,6 +907,17 @@ extension Instruction {
             emitSlot { unsafeBitCast(($0.index, 0, 0, 0, 0) as (UInt32, UInt8, UInt8, UInt8, UInt8), to: CodeSlot.self) }
         }
     }
+
+    struct ConsumeFuelOperand: Equatable, InstructionImmediate {
+        var raw: UInt64
+        @inline(__always) static func load(from pc: inout Pc) -> Self {
+            let (raw) = pc.read((UInt64).self)
+            return Self(raw: raw)
+        }
+        @inline(__always) static func emit(to emitSlot: ((Self) -> CodeSlot) -> Void) {
+            emitSlot { $0.raw }
+        }
+    }
 }
 
 extension Instruction {
@@ -1108,6 +1132,7 @@ extension Instruction {
         case .i64AtomicStore8(let immediate): return immediate
         case .i64AtomicStore16(let immediate): return immediate
         case .i64AtomicStore32(let immediate): return immediate
+        case .consumeFuel(let immediate): return immediate
         default: return nil
         }
     }
@@ -1332,6 +1357,8 @@ extension Instruction {
         case .i64AtomicStore8: return 211
         case .i64AtomicStore16: return 212
         case .i64AtomicStore32: return 213
+        case .consumeFuel: return 214
+        case .checkEpoch: return 215
         }
     }
 }
@@ -1557,6 +1584,8 @@ extension Instruction {
         case 211: return .i64AtomicStore8(Instruction.StoreOperand.load(from: &pc))
         case 212: return .i64AtomicStore16(Instruction.StoreOperand.load(from: &pc))
         case 213: return .i64AtomicStore32(Instruction.StoreOperand.load(from: &pc))
+        case 214: return .consumeFuel(Instruction.ConsumeFuelOperand.load(from: &pc))
+        case 215: return .checkEpoch
         default: fatalError("Unknown instruction opcode: \(opcode)")
         }
     }
@@ -1785,6 +1814,8 @@ extension Instruction {
         case 211: return "i64AtomicStore8"
         case 212: return "i64AtomicStore16"
         case 213: return "i64AtomicStore32"
+        case 214: return "consumeFuel"
+        case 215: return "checkEpoch"
         default: fatalError("Unknown instruction index: \(opcode)")
         }
     }
@@ -1836,7 +1867,7 @@ extension Instruction {
         case 15: return predictor.predictNext_brTable(operandPc: operandPc, sp: sp)
         case 16: return predictor.predictNext__return(operandPc: operandPc, sp: sp)
         case 17: return predictor.predictNext_endOfExecution(operandPc: operandPc, sp: sp)
-        case 202: return predictor.predictNext_breakpoint(operandPc: operandPc, sp: sp)
+        case 199: return predictor.predictNext_breakpoint(operandPc: operandPc, sp: sp)
         default: return nil
         }
     }

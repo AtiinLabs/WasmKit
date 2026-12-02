@@ -298,7 +298,13 @@ struct TableEntity /* : ~Copyable */ {
 
     /// > Note: https://webassembly.github.io/spec/core/exec/modules.html#grow-table
     /// Returns true if gorwth succeeds, otherwise returns false
-    mutating func grow(by growthSize: UInt64, value: Reference, resourceLimiter: any ResourceLimiter) throws -> Bool {
+    ///
+    /// `beforeMutation` runs once the growth is known to be permitted and before any element is
+    /// allocated; throwing from it leaves the table untouched.
+    mutating func grow(
+        by growthSize: UInt64, value: Reference, resourceLimiter: any ResourceLimiter,
+        beforeMutation: () throws -> Void = {}
+    ) throws -> Bool {
         let oldSize = UInt64(elements.count)
         guard !UInt64(elements.count).addingReportingOverflow(growthSize).overflow else {
             return false
@@ -313,15 +319,22 @@ struct TableEntity /* : ~Copyable */ {
         guard try resourceLimiter.limitTableGrowth(to: Int(newSize)) else {
             return false
         }
+        try beforeMutation()
         elements.append(contentsOf: Array(repeating: value, count: Int(growthSize)))
         return true
     }
 
-    mutating func initialize(_ segment: InternalElementSegment, from source: Int, to destination: Int, count: Int) throws {
-        try self.initialize(segment.references, from: source, to: destination, count: count)
+    mutating func initialize(
+        _ segment: InternalElementSegment, from source: Int, to destination: Int, count: Int,
+        beforeMutation: () throws -> Void = {}
+    ) throws {
+        try self.initialize(segment.references, from: source, to: destination, count: count, beforeMutation: beforeMutation)
     }
 
-    mutating func initialize(_ references: [Reference], from source: Int, to destination: Int, count: Int) throws {
+    mutating func initialize(
+        _ references: [Reference], from source: Int, to destination: Int, count: Int,
+        beforeMutation: () throws -> Void = {}
+    ) throws {
         let (destinationEnd, destinationOverflow) = destination.addingReportingOverflow(count)
         let (sourceEnd, sourceOverflow) = source.addingReportingOverflow(count)
 
@@ -332,6 +345,7 @@ struct TableEntity /* : ~Copyable */ {
             throw Trap(.tableOutOfBounds(sourceEnd))
         }
 
+        try beforeMutation()
         elements.withUnsafeMutableBufferPointer { table in
             references.withUnsafeBufferPointer { segment in
                 _ = table[destination..<destination + count].initialize(from: segment[source..<source + count])
@@ -339,9 +353,11 @@ struct TableEntity /* : ~Copyable */ {
         }
     }
 
-    mutating func fill(repeating value: Reference, from index: Int, count: Int) throws {
+    mutating func fill(repeating value: Reference, from index: Int, count: Int, beforeMutation: () throws -> Void = {}) throws {
         let (end, overflow) = index.addingReportingOverflow(count)
         guard !overflow, end <= elements.count else { throw Trap(.tableOutOfBounds(end)) }
+
+        try beforeMutation()
 
         elements.withUnsafeMutableBufferPointer {
             $0[index..<index + count].initialize(repeating: value)
@@ -351,7 +367,8 @@ struct TableEntity /* : ~Copyable */ {
     static func copy(
         _ sourceTable: UnsafeBufferPointer<Reference>,
         _ destinationTable: UnsafeMutableBufferPointer<Reference>,
-        from source: Int, to destination: Int, count: Int
+        from source: Int, to destination: Int, count: Int,
+        beforeMutation: () throws -> Void = {}
     ) throws {
         let (destinationEnd, destinationOverflow) = destination.addingReportingOverflow(count)
         let (sourceEnd, sourceOverflow) = source.addingReportingOverflow(count)
@@ -363,6 +380,7 @@ struct TableEntity /* : ~Copyable */ {
             throw Trap(.tableOutOfBounds(Int(sourceEnd)))
         }
 
+        try beforeMutation()
         let source = UnsafeBufferPointer(rebasing: sourceTable[source..<source + count])
         let destination = UnsafeMutableBufferPointer(rebasing: destinationTable[destination..<destination + count])
 
@@ -383,13 +401,16 @@ extension TableEntity: ValidatableEntity {
 typealias InternalTable = EntityHandle<TableEntity>
 
 extension InternalTable {
-    func copy(_ sourceTable: InternalTable, from source: Int, to destination: Int, count: Int) throws {
+    func copy(
+        _ sourceTable: InternalTable, from source: Int, to destination: Int, count: Int,
+        beforeMutation: () throws -> Void = {}
+    ) throws {
         // Check if the source and destination tables are the same for dynamic exclusive
         // access enforcement
         if self == sourceTable {
             try withValue {
                 try $0.elements.withUnsafeMutableBufferPointer {
-                    try TableEntity.copy(UnsafeBufferPointer($0), $0, from: source, to: destination, count: count)
+                    try TableEntity.copy(UnsafeBufferPointer($0), $0, from: source, to: destination, count: count, beforeMutation: beforeMutation)
                 }
             }
         } else {
@@ -397,7 +418,7 @@ extension InternalTable {
                 try sourceTable.withValue { sourceTable in
                     try destinationTable.elements.withUnsafeMutableBufferPointer { dest in
                         try sourceTable.elements.withUnsafeBufferPointer { src in
-                            try TableEntity.copy(src, dest, from: source, to: destination, count: count)
+                            try TableEntity.copy(src, dest, from: source, to: destination, count: count, beforeMutation: beforeMutation)
                         }
                     }
                 }
@@ -480,7 +501,10 @@ struct MemoryEntity /* : ~Copyable */ {
 
     /// > Note:
     /// <https://webassembly.github.io/spec/core/exec/modules.html#grow-mem>
-    mutating func grow(by pageCount: Int, resourceLimiter: any ResourceLimiter) throws -> Value {
+    ///
+    /// `beforeMutation` runs once the growth is known to be permitted and before any page is
+    /// allocated; throwing from it leaves the memory untouched.
+    mutating func grow(by pageCount: Int, resourceLimiter: any ResourceLimiter, beforeMutation: () throws -> Void = {}) throws -> Value {
         let newPageCount = data.count / Self.pageSize + pageCount
 
         guard newPageCount <= maxPageCount else {
@@ -490,13 +514,14 @@ struct MemoryEntity /* : ~Copyable */ {
             return limit.isMemory64 ? .i64((-1 as Int64).unsigned) : .i32((-1 as Int32).unsigned)
         }
 
+        try beforeMutation()
         let result = Int32(data.count / MemoryEntity.pageSize).unsigned
         data.append(contentsOf: Array(repeating: 0, count: Int(pageCount) * MemoryEntity.pageSize))
 
         return limit.isMemory64 ? .i64(UInt64(result)) : .i32(result)
     }
 
-    mutating func copy(from source: UInt64, to destination: UInt64, count: UInt64) throws {
+    mutating func copy(from source: UInt64, to destination: UInt64, count: UInt64, beforeMutation: () throws -> Void = {}) throws {
         let (destinationEnd, destinationOverflow) = destination.addingReportingOverflow(count)
         let (sourceEnd, sourceOverflow) = source.addingReportingOverflow(count)
 
@@ -505,6 +530,7 @@ struct MemoryEntity /* : ~Copyable */ {
         else {
             throw Trap(.memoryOutOfBounds)
         }
+        try beforeMutation()
         data.withUnsafeMutableBufferPointer {
             guard let base = UnsafeMutableRawPointer($0.baseAddress) else { return }
             let dest = base.advanced(by: Int(destination))
@@ -513,7 +539,10 @@ struct MemoryEntity /* : ~Copyable */ {
         }
     }
 
-    mutating func initialize(_ segment: InternalDataSegment, from source: UInt32, to destination: UInt64, count: UInt32) throws {
+    mutating func initialize(
+        _ segment: InternalDataSegment, from source: UInt32, to destination: UInt64, count: UInt32,
+        beforeMutation: () throws -> Void = {}
+    ) throws {
         let (destinationEnd, destinationOverflow) = destination.addingReportingOverflow(UInt64(count))
         let (sourceEnd, sourceOverflow) = source.addingReportingOverflow(count)
 
@@ -522,6 +551,7 @@ struct MemoryEntity /* : ~Copyable */ {
         else {
             throw Trap(.memoryOutOfBounds)
         }
+        try beforeMutation()
         data.withUnsafeMutableBufferPointer { memory in
             segment.data.withUnsafeBufferPointer { segment in
                 guard
