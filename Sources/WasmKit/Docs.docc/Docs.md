@@ -106,6 +106,11 @@ See [examples](https://github.com/swiftwasm/WasmKit/tree/main/Examples) for exec
 - ``Memory``
 - ``Table``
 
+### Bounding Execution
+
+- ``Fuel``
+- ``EpochTicker``
+
 ### Extending Runtime
 
 - ``Imports``

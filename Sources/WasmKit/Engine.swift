@@ -13,6 +13,14 @@ public final class Engine {
     let interceptor: EngineInterceptor?
     let funcTypeInterner: Interner<FunctionType>
 
+    /// Advances this engine's epoch. Send it to the thread that should stop guest code, such as
+    /// a timer.
+    ///
+    /// With ``EngineConfiguration/epochInterruption``, guest code checks the epoch at every
+    /// function entry and loop header, and traps once it reaches the deadline set by
+    /// ``Store/setEpochDeadline(ticksBeyondCurrent:)``.
+    public let epochTicker = EpochTicker()
+
     /// Create a new execution engine.
     ///
     /// - Parameters:
@@ -94,6 +102,25 @@ public struct EngineConfiguration: Sendable {
     /// The WebAssembly features that can be used by Wasm modules running on this engine.
     public var features: WasmFeatureSet
 
+    /// Whether the engine instruments translated code to consume fuel as it runs. (Default: `false`)
+    ///
+    /// When enabled, give a store a budget with ``Store/fuel``. Execution traps once the budget
+    /// is exhausted, and the store stays usable: set a new budget and call again.
+    ///
+    /// This is a translation-time property. Code translated by an engine without fuel metering is
+    /// never metered, which is why this lives on the engine rather than on the store.
+    public var fuelMetering: Bool
+
+    /// Whether the engine instruments translated code to check the engine's epoch. (Default: `false`)
+    ///
+    /// When enabled, every function entry and loop header compares the epoch advanced by
+    /// ``EpochTicker/increment()`` with the store's deadline, set with
+    /// ``Store/setEpochDeadline(ticksBeyondCurrent:)``. Another thread can then stop a running
+    /// guest: the call traps.
+    ///
+    /// Like ``fuelMetering``, this is a translation-time property.
+    public var epochInterruption: Bool
+
     /// Initializes a new instance of `EngineConfiguration`.
     ///
     /// - Parameter threadingModel: The threading model to use for the virtual
@@ -105,16 +132,24 @@ public struct EngineConfiguration: Sendable {
     /// interpreter. If `nil`, the default stack size (512KB) will be used.
     /// - Parameter features: The WebAssembly features that can be used by Wasm
     /// modules running on this engine.
+    /// - Parameter fuelMetering: Whether translated code consumes fuel as it
+    /// runs, so that execution can be bounded with ``Store/fuel``.
+    /// - Parameter epochInterruption: Whether translated code checks the engine's epoch, so that
+    /// another thread can stop execution with ``Engine/epochTicker``.
     public init(
         threadingModel: ThreadingModel? = nil,
         compilationMode: CompilationMode? = nil,
         stackSize: Int? = nil,
-        features: WasmFeatureSet = .default
+        features: WasmFeatureSet = .default,
+        fuelMetering: Bool = false,
+        epochInterruption: Bool = false
     ) {
         self.threadingModel = threadingModel ?? .defaultForCurrentPlatform
         self.compilationMode = compilationMode ?? .lazy
         self.stackSize = stackSize ?? (1 << 19)
         self.features = features
+        self.fuelMetering = fuelMetering
+        self.epochInterruption = epochInterruption
     }
 }
 

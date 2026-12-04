@@ -12,6 +12,9 @@ add_wasmkit_library(WasmKit
   Component/CanonicalOptions.swift
   Component/ComponentTypes.swift
   Execution/DebuggerInstructionMapping.swift
+  Execution/EpochTicker.swift
+  Execution/Instructions/Epoch.swift
+  Execution/Instructions/Fuel.swift
   Execution/Instructions/Control.swift
   Execution/Instructions/Instruction.swift
   Execution/Instructions/Table.swift

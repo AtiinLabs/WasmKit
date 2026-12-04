@@ -49,6 +49,25 @@ public struct Trap: Error, CustomStringConvertible {
         return desc
     }
 
+    /// Whether execution stopped because the store ran out of ``Store/fuel``.
+    public var isOutOfFuel: Bool {
+        if case .outOfFuel = reason { return true }
+        return false
+    }
+
+    /// Whether execution stopped because the engine's epoch reached the deadline set by
+    /// ``Store/setEpochDeadline(ticksBeyondCurrent:)``.
+    public var isEpochDeadlineReached: Bool {
+        if case .epochDeadlineReached = reason { return true }
+        return false
+    }
+
+    /// Whether execution stopped because the interpreter's call stack was exhausted.
+    public var isCallStackExhausted: Bool {
+        if case .callStackExhausted = reason { return true }
+        return false
+    }
+
     func withBacktrace(_ backtrace: Backtrace) -> Trap {
         var trap = self
         trap.backtrace = backtrace
@@ -87,6 +106,10 @@ package enum TrapReason: Error, CustomStringConvertible {
     case integerOverflow
     /// Invalid conversion to integer
     case invalidConversionToInteger
+    /// Execution consumed all of the fuel budgeted by ``Store/fuel``
+    case outOfFuel
+    /// The engine's epoch reached the deadline set by ``Store/setEpochDeadline(ticksBeyondCurrent:)``
+    case epochDeadlineReached
 
     /// The description of the trap reason.
     package var description: String {
@@ -105,6 +128,10 @@ package enum TrapReason: Error, CustomStringConvertible {
             return "integer overflow"
         case .invalidConversionToInteger:
             return "invalid conversion to integer"
+        case .outOfFuel:
+            return "out of fuel"
+        case .epochDeadlineReached:
+            return "epoch deadline reached"
         case .indirectCallToNull(let elementIndex):
             return "indirect call to null element (uninitialized element \(elementIndex))"
         case .typeMismatchCall(let actual, let expected):
